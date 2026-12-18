@@ -36,7 +36,11 @@ import os
 import re
 import threading
 import time
+import zipfile
+from collections.abc import MutableMapping
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeout
+from concurrent.futures import wait as futures_wait
 from pathlib import Path
 
 import numpy as np
@@ -48,7 +52,12 @@ MODEL_FILE = "region_model_idx22.onnx"
 METADATA_KEY = "fiveatlas_region_model"
 
 CANVAS, SIGMA, MARGIN, BIN_UM = 640, 0.8, 0.05, 25.0
-READ_THREADS = 8
+#: pieces of the transcripts read at once: on a slow network or a cloud drive most of the
+#: time is round trips, so many at once (32 instead of 8: 45 s instead of 155 s at 100 ms
+#: a round trip, on a 2.3 GB file; 3 s instead of 5 on a local disk)
+READ_THREADS = 32
+#: reading the transcripts gives up when no piece of the file has come in for this long
+READ_STALL_S = 300
 #: the local copies of each section's panel points; oldest-used go first past this
 CACHE_MAX_BYTES = 5_000_000_000
 #: grid used to settle most points at once when testing them against the outline
@@ -232,24 +241,116 @@ def _gene_names(attrs):
     raise PredictError("The transcript file does not list its genes.")
 
 
-def read_points(transcripts_path, genes):
+class _SharedZip(MutableMapping):
+    """Read-only zarr store over a zip whose members are stored as they are (zarr's own
+    zips are: the chunks are compressed inside, not by the zip). The zip's index is read
+    once and shared by every thread, and each thread reads through its own file handle,
+    one read per member. A zarr.ZipStore per thread parses the whole index once per
+    thread instead (about 25 MB and a fraction of a second each for a Xenium file),
+    which made many threads cost more than they saved. Many threads matter on a slow
+    network or a cloud drive, where each read waits for a round trip."""
+
+    def __init__(self, path):
+        self.path = str(path)
+        with zipfile.ZipFile(self.path) as z:
+            infos = z.infolist()
+        if any(i.compress_type != zipfile.ZIP_STORED or i.flag_bits & 0x1 for i in infos):
+            raise ValueError("the zip compresses its members")
+        enc = lambda i: i.filename.encode("utf-8" if i.flag_bits & 0x800 else "cp437")  # noqa: E731
+        self.index = {i.filename: (i.header_offset, i.compress_size, len(enc(i)))
+                      for i in infos if not i.filename.endswith("/")}
+        self._local, self._handles, self._guard = threading.local(), [], threading.Lock()
+
+    def _fh(self):
+        fh = getattr(self._local, "fh", None)
+        if fh is None:
+            fh = self._local.fh = open(self.path, "rb", buffering=0)
+            with self._guard:
+                self._handles.append(fh)
+        return fh
+
+    def __getitem__(self, key):
+        off, size, name_len = self.index[key]
+        fh = self._fh()
+        fh.seek(off)
+        # the local header, its name and (usually) its extra field, and the data: one read
+        buf = fh.read(30 + name_len + 64 + size)
+        if buf[:4] != b"PK\x03\x04":
+            raise KeyError(f"{key}: no zip entry where the index says")
+        start = 30 + int.from_bytes(buf[26:28], "little") + int.from_bytes(buf[28:30], "little")
+        data = buf[start:start + size]
+        if len(data) < size:                    # a longer extra field than guessed
+            fh.seek(off + start + len(data))
+            data += fh.read(size - len(data))
+        return data
+
+    def __contains__(self, key):
+        return key in self.index
+
+    def __iter__(self):
+        return iter(self.index)
+
+    def __len__(self):
+        return len(self.index)
+
+    def __setitem__(self, key, value):
+        raise PermissionError("read only")
+
+    def __delitem__(self, key):
+        raise PermissionError("read only")
+
+    def close(self):
+        with self._guard:
+            for fh in self._handles:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+            self._handles.clear()
+
+
+def read_points(transcripts_path, genes, report=lambda done, total: None):
     """Every transcript of the panel genes, in microns, plus the extent of ALL
     transcripts. Reads every grid level, like the batch that made the validated
     canvases: the counts (and with them the p99.5 scale) are part of the model's
-    input definition."""
+    input definition.
+
+    report(done, total) is called about once a second: total is None while the file
+    is being opened (on a cloud drive that is when it downloads), then the pieces
+    read so far. It may raise (Stop) to give up. No piece finishing for
+    READ_STALL_S raises a PredictError instead of waiting for ever."""
     import zarr
 
     p = Path(transcripts_path)
     stores, stores_guard, local = [], threading.Lock(), threading.local()
+    shared = []                     # the one _SharedZip, when the zip allows it
+    pool = ThreadPoolExecutor(READ_THREADS)
+
+    def waited(fut):
+        while True:
+            try:
+                return fut.result(timeout=1.0)
+            except FuturesTimeout:
+                report(None, None)
 
     def open_root():
-        # A ZipStore serves one read at a time, so each thread gets its own.
         if p.is_dir():
             return zarr.open_group(str(p), mode="r")
+        if shared:
+            return zarr.open_group(shared[0], mode="r")
+        # A ZipStore serves one read at a time, so each thread gets its own.
         store = zarr.ZipStore(str(p), mode="r")
         with stores_guard:
             stores.append(store)
         return zarr.open_group(store, mode="r")
+
+    def first_root():
+        if p.is_file():
+            try:
+                shared.append(_SharedZip(p))
+            except (ValueError, NotImplementedError):    # members compressed by the zip
+                pass
+        return open_root()
 
     def thread_root():
         if not hasattr(local, "root"):
@@ -257,7 +358,8 @@ def read_points(transcripts_path, genes):
         return local.root
 
     try:
-        root = open_root()
+        report(None, None)
+        root = waited(pool.submit(first_root))
         names = _gene_names(dict(root.attrs))
         if "grids" not in root:
             raise PredictError("The transcript file has no per-transcript grids to predict from.")
@@ -277,11 +379,35 @@ def read_points(transcripts_path, genes):
             sel = np.isin(gid, ids)
             return xy.min(0), xy.max(0), xy[sel], gid[sel]
 
-        with ThreadPoolExecutor(READ_THREADS) as pool:
-            found = [r for r in pool.map(read_cell, cells) if r is not None]
+        results = [None] * len(cells)
+        futs = {pool.submit(read_cell, c): k for k, c in enumerate(cells)}
+        pending, done, last = set(futs), 0, time.time()
+        report(0, len(cells))
+        while pending:
+            fin, pending = futures_wait(pending, timeout=1.0)
+            for fut in fin:
+                results[futs[fut]] = fut.result()
+            if fin:
+                done, last = done + len(fin), time.time()
+            elif time.time() - last > READ_STALL_S:
+                raise PredictError(
+                    f"Reading the transcripts stopped: nothing new came from {p.name} for "
+                    f"{READ_STALL_S // 60} minutes ({done:,} of {len(cells):,} pieces read). "
+                    "The drive or the connection it is on has stalled. If the dataset is in Box "
+                    "or another cloud folder, make that folder available offline, wait for it to "
+                    "download, and predict again.")
+            report(done, len(cells))
+        found = [r for r in results if r is not None]
     finally:
-        for store in stores:
-            store.close()
+        # Stop or a stall: the reads still running are left behind, not waited for
+        # (a read cut short by its store closing just fails, unseen)
+        pool.shutdown(wait=False, cancel_futures=True)
+        with stores_guard:
+            for store in stores + shared:
+                try:
+                    store.close()
+                except Exception:
+                    pass
     keep = [r for r in found if len(r[2])]
     if not keep:
         raise PredictError("None of the model's 18 genes were found in this dataset.")
@@ -336,23 +462,235 @@ def _cache_write(f, xy, gid, panel, missing, lo, hi):
         pass
 
 
+# ---- the panel's points, saved next to the transcripts for the next person ----------
+# The model needs only its 18 genes: about 40 MB for a section whose transcripts file is
+# 2.3 GB. Once anyone has read a section, the points are saved beside its transcripts, so
+# whoever predicts it next from Box, a VPN or any slow drive downloads 40 MB instead.
+# The file is only a shortcut: one that is damaged, half-written, made for other genes or
+# from another transcripts file is ignored and the transcripts are read as before.
+
+POINTS_FILE = "fiveatlas_predict_points_{}.npz"
+POINTS_FORMAT = 1
+
+
+def points_file(transcripts_path, genes) -> Path:
+    tag = hashlib.sha1(json.dumps(list(genes)).encode()).hexdigest()[:8]
+    return Path(transcripts_path).parent / POINTS_FILE.format(tag)
+
+
+def _blosc():
+    import numcodecs
+    return numcodecs.Blosc(cname="zstd", clevel=5, shuffle=numcodecs.Blosc.BITSHUFFLE)
+
+
+def points_read(f, transcripts_path, genes):
+    """The saved points, or None when there are none that can be trusted. Checked against
+    the transcripts by size only: reading even a byte of a transcripts file in Box would
+    download all of it, which is what this file is there to avoid."""
+    try:
+        size = os.stat(transcripts_path).st_size
+        with np.load(f, allow_pickle=False) as z:
+            info = json.loads(str(z["info"]))
+            if (info.get("format") != POINTS_FORMAT or info.get("genes") != list(genes)
+                    or info.get("source_size") != size):
+                return None
+            n, codec = int(info["n"]), _blosc()
+            xy = np.frombuffer(codec.decode(z["xy"].tobytes()), np.dtype(info["xy_dtype"])).reshape(n, 2).copy()
+            gid = np.frombuffer(codec.decode(z["gid"].tobytes()), np.dtype(info["gid_dtype"])).copy()
+            lo, hi = z["lo"], z["hi"]
+        if len(gid) != n or lo.shape != (2,) or hi.shape != (2,):
+            return None
+        return xy, gid, info["panel"], info["missing"], lo, hi
+    except Exception:               # absent, damaged, half-written, an older format
+        return None
+
+
+def points_write(f, transcripts_path, genes, out) -> bool:
+    """Save the points beside the transcripts. Never fails a prediction: a read-only
+    folder, a full disk or a file someone else is writing just means no file. Written
+    under a temporary name and renamed, so nobody ever reads half of one."""
+    if os.environ.get("ATLAS_NO_POINTS_FILE") == "1":
+        return False
+    xy, gid, panel, missing, lo, hi = out
+    tmp = f.with_name(f"{f.stem}.{os.getpid()}-{threading.get_ident()}.part")
+    try:
+        st = os.stat(transcripts_path)
+        xy, gid = np.ascontiguousarray(xy), np.ascontiguousarray(gid)
+        codec = _blosc()
+        info = {"format": POINTS_FORMAT, "genes": list(genes), "panel": panel, "missing": missing,
+                "n": int(len(xy)), "xy_dtype": xy.dtype.str, "gid_dtype": gid.dtype.str,
+                "source": Path(transcripts_path).name, "source_size": st.st_size,
+                "source_mtime_ns": st.st_mtime_ns, "made_by": f"FiveAtlas {config.VERSION}",
+                "about": "The 18 genes' points FiveAtlas's Predict reads from the transcripts beside "
+                         "this file, saved so the next Predict downloads this instead of the whole "
+                         "transcripts file. Safe to delete: it is made again when needed."}
+        with open(tmp, "wb") as fh:
+            np.savez(fh, xy=np.frombuffer(codec.encode(xy), np.uint8), gid=np.frombuffer(codec.encode(gid), np.uint8),
+                     lo=np.asarray(lo), hi=np.asarray(hi), info=np.array(json.dumps(info)))
+        os.replace(tmp, f)
+        return True
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return False
+
+
+def _points_write_later(f, transcripts_path, genes, out):
+    """Saving to Box or a share can take a while; Predict doesn't wait for it."""
+    def work():
+        if points_read(f, transcripts_path, genes) is None:      # nobody saved one meanwhile
+            points_write(f, transcripts_path, genes, out)
+
+    if os.environ.get("ATLAS_NO_POINTS_FILE") != "1":
+        threading.Thread(target=work, daemon=True, name="predict-points-save").start()
+
+
 _read_locks: dict = {}
 _read_locks_guard = threading.Lock()
 
 
-def load_points(transcripts_path, genes):
+_reading: dict = {}          # cache file -> progress of the read in hand: {done, total, t0, last}
+
+
+def _not_downloaded(path):
+    """True when the file is listed on this computer but its contents are still in the
+    cloud (Box Drive, iCloud, OneDrive, Google Drive): reading it downloads it first."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    if getattr(st, "st_flags", 0) & 0x40000000:                     # macOS: SF_DATALESS
+        return True
+    # Windows: recall on data access / recall on open / offline
+    return bool(getattr(st, "st_file_attributes", 0) & (0x400000 | 0x40000 | 0x1000))
+
+
+def _in_cloud_folder(path):
+    parts = {s.lower() for s in Path(path).parts}
+    return bool(parts & {"box", "box-box", "cloudstorage", "onedrive", "icloud drive", "dropbox", "google drive"}) \
+        or any(s.startswith(("box-", "onedrive", "googledrive")) for s in parts)
+
+
+def _reading_words(prog, name, size, cloud):
+    """The button's text and the line under it, while the transcripts are read."""
+    gb = f"{size / 1e9:.1f} GB" if size >= 1e8 else f"{size / 1e6:.0f} MB"
+    now = time.time()
+    if prog is None or prog["total"] is None:
+        waited = now - prog["t0"] if prog else 0
+        if cloud == "download":
+            return (f"Downloading transcripts ({gb})",
+                    f"{name} is in Box or another cloud folder and not on this computer yet, so all "
+                    f"{gb} of it is downloaded first. On a slow connection that takes a while; after "
+                    "that, predicting this section again is quick. Stop, and making the dataset "
+                    "folder available offline, downloads it without waiting here.")
+        if waited > 30:
+            return (f"Opening transcripts ({gb})",
+                    f"Opening {name} is slow{': it is in a cloud folder and may be downloading' if cloud else ''}. "
+                    "On a network or cloud drive the whole file may have to come over first.")
+        return f"Opening transcripts ({gb})", None
+    pct = int(100 * prog["done"] / max(prog["total"], 1))
+    note = f"{prog['done']:,} of {prog['total']:,} pieces of {name} ({gb})"
+    idle = now - prog["last"]
+    if idle > 30:
+        note += (f". Nothing new for {int(idle)} s: the drive or connection may have stalled; "
+                 f"it gives up by itself after {READ_STALL_S // 60} minutes without anything new.")
+    return f"Reading transcripts {pct}%", note
+
+
+def _saved_points(pf, transcripts_path, genes, stage):
+    """points_read on a worker thread, so the button keeps saying what is going on (a
+    saved file in Box downloads first) and Stop works. None: read the transcripts."""
+    try:
+        size = os.stat(pf).st_size
+    except OSError:
+        return None
+    mb = f"{size / 1e6:.0f} MB"
+    words = (f"Reading saved points ({mb})",
+             f"{pf.name} holds this section's 18-gene points, saved by an earlier Predict, so "
+             f"only {mb} is read instead of the whole transcripts file"
+             f"{'; it is downloading from the cloud first' if _not_downloaded(pf) else ''}.")
+    box, t0 = {}, time.time()
+
+    def work():
+        box["out"] = points_read(pf, transcripts_path, genes)
+
+    th = threading.Thread(target=work, daemon=True, name="predict-points-read")
+    th.start()
+    while th.is_alive():
+        if stage is not None:
+            stage(*words)
+        th.join(1.0)
+        if th.is_alive() and time.time() - t0 > READ_STALL_S:
+            raise PredictError(
+                f"Reading the saved points ({pf.name}, {mb}) did not finish in {READ_STALL_S // 60} "
+                "minutes. The drive or the connection it is on has stalled. If the dataset is in "
+                "Box or another cloud folder, make that folder available offline, wait for it to "
+                "download, and predict again.")
+    return box.get("out")
+
+
+def load_points(transcripts_path, genes, stage=None):
     """read_points through the local cache. One reader per section: a Predict that
-    arrives during the read-ahead waits for it instead of reading the file twice."""
+    arrives during the read-ahead waits for it instead of reading the file twice,
+    and shows how far that read has got. stage(text, note) may raise (Stop)."""
     f = _cache_file(transcripts_path, genes)
     with _read_locks_guard:
         lock = _read_locks.setdefault(f, threading.Lock())
-    with lock:
+    name = Path(transcripts_path).name
+    try:
+        size = os.stat(transcripts_path).st_size
+    except OSError:
+        size = 0
+    cloud = "download" if _not_downloaded(transcripts_path) else _in_cloud_folder(transcripts_path)
+
+    def show(prog):
+        if stage is not None:
+            stage(*_reading_words(prog, name, size, cloud))
+
+    show(None)
+    while not lock.acquire(timeout=1.0):
+        show(_reading.get(f))                       # the read-ahead has it: how far it is
+    try:
         hit = _cache_read(f)
         if hit is not None:
             return hit
-        out = read_points(transcripts_path, genes)
+        pf = points_file(transcripts_path, genes)
+        if pf.exists():
+            hit = _saved_points(pf, transcripts_path, genes, stage)
+            if hit is not None:
+                _cache_write(f, *hit)
+                return hit
+        prog = {"done": 0, "total": None, "t0": time.time(), "last": time.time()}
+        _reading[f] = prog
+
+        def report(done, total):
+            if done is not None and (done != prog["done"] or prog["total"] is None):
+                prog["last"] = time.time()
+            prog["done"], prog["total"] = (done or 0), total
+            show(prog)
+
+        try:
+            out = read_points(transcripts_path, genes, report)
+        except (PredictError, Stopped):
+            raise
+        except (zipfile.BadZipFile, KeyError, RuntimeError, ValueError, EOFError) as e:
+            raise PredictError(
+                f"{name} looks damaged or not completely downloaded, so it can't be read "
+                f"({type(e).__name__}: {e}). If it is in Box or another cloud folder, let it "
+                "finish downloading (or download it again), then Predict again; otherwise copy "
+                "it again from where it came from.") from e
+        except OSError as e:
+            raise PredictError(
+                f"{name} couldn't be read ({type(e).__name__}: {e}). If it is on a network "
+                "drive or in a cloud folder, check the connection, then Predict again.") from e
         _cache_write(f, *out)
+        _points_write_later(pf, transcripts_path, genes, out)
         return out
+    finally:
+        _reading.pop(f, None)
+        lock.release()
 
 
 _wanted = None
@@ -871,7 +1209,7 @@ def qc(lab, cut_x, um_per_px, missing):
 
 
 def predict_section(transcripts_path, pixel_size, orient, W, H, roi_um, roi_name, medial, dorsal, trim, pieces, id_prop,
-                    stage=lambda s: None, model=None, smooth=True):
+                    stage=lambda s, note=None: None, model=None, smooth=True):
     """All of it. `roi_um` is a shapely geometry in displayed-frame microns, or None for
     the whole slide. `medial` ('right'|'left') and `dorsal` ('up'|'down') say how the
     section lies on screen; the annotator states them, nothing here guesses."""
@@ -881,7 +1219,7 @@ def predict_section(transcripts_path, pixel_size, orient, W, H, roi_um, roi_name
     genes = list(meta["channel_names"])
     stage("Reading transcripts")
     t0 = time.time()
-    xy, gid, panel, missing, lo, hi = load_points(transcripts_path, genes)
+    xy, gid, panel, missing, lo, hi = load_points(transcripts_path, genes, stage)
     xy, lo, hi = to_display(xy, lo, hi, pixel_size, orient, W, H)
     roi = roi_um if roi_um is not None else box(float(lo[0]), float(lo[1]), float(hi[0]), float(hi[1]))
     stage("Finding the tissue")
@@ -930,13 +1268,20 @@ def submit(key, fn) -> bool:
         job = {"state": "running", "stage": "Starting", "started": time.time()}
         _jobs[key] = job
 
-    def stage(s):
-        job["stage"] = s
+    def stage(s, note=None):
+        if job.get("stop"):
+            raise Stopped()
+        job["stage"], job["note"] = s, note
 
     def work():
         try:
-            job["result"] = fn(stage)
+            out = fn(stage)
+            if job.get("stop"):
+                raise Stopped()
+            job["result"] = out
             job["state"] = "done"
+        except Stopped:
+            job["error"], job["state"] = STOPPED, "failed"
         except PredictError as e:
             job["error"], job["state"] = str(e), "failed"
         except Exception as e:
@@ -946,11 +1291,30 @@ def submit(key, fn) -> bool:
     return True
 
 
+class Stopped(Exception):
+    """The annotator pressed Stop."""
+
+
+STOPPED = ("Stopped. If the transcripts were still downloading from Box or another cloud "
+           "folder, make the dataset folder available offline and predict again once it has "
+           "downloaded: then it takes a minute or so.")
+
+
+def stop(key) -> bool:
+    """Ask a running prediction to stop; it does at its next step (reading: within a second)."""
+    job = _jobs.get(key)
+    if not job or job["state"] != "running":
+        return False
+    job["stop"] = True
+    return True
+
+
 def job_state(key) -> dict:
     job = _jobs.get(key)
     if not job:
         return {"state": "idle"}
-    out = {"state": job["state"], "stage": job["stage"], "elapsed": round(time.time() - job["started"], 1)}
+    out = {"state": job["state"], "stage": job["stage"], "elapsed": round(time.time() - job["started"], 1),
+           "note": job.get("note"), "stopping": bool(job.get("stop"))}
     if job["state"] == "failed":
         out["error"] = job["error"]
     if job["state"] == "done":

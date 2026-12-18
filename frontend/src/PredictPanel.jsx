@@ -158,7 +158,7 @@ export default function PredictPanel({ dsId, fc, idProp, aliases, busy, onResult
         }
         if (!live.current) return;
         if (s.state === 'running') {
-          setJob({ stage: s.stage, elapsed: s.elapsed });
+          setJob({ stage: s.stage, elapsed: s.elapsed, note: s.note, stopping: s.stopping });
           await sleep(500);
         } else {
           setJob(null);
@@ -184,7 +184,7 @@ export default function PredictPanel({ dsId, fc, idProp, aliases, busy, onResult
     if (!s || !live.current) return;
     if (s.state === 'running') {
       setProblem(null); setLost(false);
-      setJob({ stage: s.stage, elapsed: s.elapsed });
+      setJob({ stage: s.stage, elapsed: s.elapsed, note: s.note, stopping: s.stopping });
       poll();
     } else if (s.state === 'done') {
       if (fromMount && wasSeen(dsId, s)) return;
@@ -202,6 +202,12 @@ export default function PredictPanel({ dsId, fc, idProp, aliases, busy, onResult
     return () => { live.current = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dsId]);
+
+  // Stop: the job gives up at its next step (while reading, within a second)
+  const stopJob = async () => {
+    setJob((j) => (j ? { ...j, stopping: true } : j));
+    try { await api.stopPredict(dsId); } catch (e) { /* the next poll says how it stands */ }
+  };
 
   const start = async () => {
     if (!status || !status.available) { setShowWhy(true); recheck(); return; }
@@ -254,6 +260,10 @@ export default function PredictPanel({ dsId, fc, idProp, aliases, busy, onResult
             : `${job.elapsed ? `${Math.round(job.elapsed)} s · ` : ''}${job.stage}…`)
           : 'Predict regions'}
       </button>
+      {running && !job.retrying && (
+        <button className="btn sm" disabled={!!job.stopping} onClick={stopJob}
+          title="stop this prediction">{job.stopping ? 'Stopping…' : 'Stop'}</button>
+      )}
       {unavailable ? (
         <button type="button" className={whyOpen ? 'predict-note on' : 'predict-note'}
           title={`${status.reason} Click for details.`} onClick={() => setShowWhy((w) => !w)}>
@@ -265,6 +275,11 @@ export default function PredictPanel({ dsId, fc, idProp, aliases, busy, onResult
         <button className={open ? 'btn sm on' : 'btn sm'} disabled={running || !!why}
           title={why || 'Prediction options: outline and which way the section faces'}
           onClick={() => setOpen((o) => !o)}>▾</button>
+      )}
+      {running && !job.retrying && job.note && !open && !whyOpen && (
+        <div className="predict-pop" role="status">
+          <div className="hint">{job.note}</div>
+        </div>
       )}
       {done && !warnings.length && (
         <span className="predict-done" title="A model's map, not an annotation: check it before saving. Ctrl+Z takes it back.">
@@ -347,7 +362,8 @@ export default function PredictPanel({ dsId, fc, idProp, aliases, busy, onResult
         <div className="predict-pop warn" role="alert">
           <div className="savetoast-head">
             <b>{problem
-              ? (lost ? 'Prediction not followed' : problem === RESTARTED ? 'Prediction stopped' : 'Prediction failed')
+              ? (lost ? 'Prediction not followed'
+                : problem === RESTARTED || /^Stopped\./.test(problem) ? 'Prediction stopped' : 'Prediction failed')
               : `${done.count} regions placed: worth a look`}</b>
             <button className="savetoast-x" title="close" onClick={() => { setProblem(null); setLost(false); setDone(null); }}>×</button>
           </div>

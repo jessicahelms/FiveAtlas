@@ -265,6 +265,12 @@ export async function preparePredict(ds, model) {
   return r.json();
 }
 
+export async function stopPredict(ds) {
+  const r = await fetch(`${API}/datasets/${ds}/regions/predict/stop`, { method: 'POST' });
+  if (!r.ok) throw new Error(`${r.status}: ${await r.text()}`);
+  return r.json();
+}
+
 export async function predictState(ds) {
   const r = await fetch(`${API}/datasets/${ds}/regions/predict`);
   if (!r.ok) throw new Error(`${r.status}: ${await r.text()}`);

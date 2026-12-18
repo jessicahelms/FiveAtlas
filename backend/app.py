@@ -2489,6 +2489,12 @@ def regions_predict_state(ds_id: str):
     return PRED.job_state(ds_id)
 
 
+@app.post("/api/datasets/{ds_id}/regions/predict/stop")
+def regions_predict_stop(ds_id: str):
+    """Stop button: the running prediction gives up at its next step."""
+    return {"stopping": PRED.stop(ds_id)}
+
+
 @app.post("/api/datasets/{ds_id}/regions/predict/prepare")
 async def regions_predict_prepare(ds_id: str, request: Request):
     """Start reading this dataset's transcripts in the background, so Predict is quick."""

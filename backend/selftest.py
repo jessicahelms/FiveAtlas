@@ -152,6 +152,65 @@ def _region_model():
     return f"onnxruntime {ort.__version__}, model {meta['model_id'][:40]} ran ({lab.shape[0]} px canvas)"
 
 
+def _transcript_read():
+    # Predict's "Reading transcripts" step: several threads, each with its own
+    # ZipStore, decompressing blosc-zstd chunks off the main thread -- laid out like a
+    # Xenium transcripts.zarr.zip. Importing zarr proves nothing about that, and a
+    # hang here would only show on a colleague's machine, so run it with a deadline.
+    import shutil
+    import tempfile
+    import threading
+    import time
+    from pathlib import Path
+
+    import numcodecs
+    import numpy as np
+    import zarr
+    import predict
+
+    tmp = Path(tempfile.mkdtemp(prefix="fiveatlas_selftest_"))
+    try:
+        f = tmp / "transcripts.zarr.zip"
+        genes = [f"G{i}" for i in range(24)]
+        comp = numcodecs.Blosc(cname="zstd", clevel=5, shuffle=numcodecs.Blosc.SHUFFLE)
+        rng = np.random.default_rng(1)
+        store = zarr.ZipStore(str(f), mode="w")
+        root = zarr.group(store)
+        root.attrs["gene_names"] = genes
+        want = 0
+        for level in range(2):
+            for c in range(48):
+                n = 3000
+                g = root.create_group(f"grids/{level}/{c},0")
+                gid = rng.integers(0, len(genes), (n, 1)).astype(np.uint16)
+                g.array("location", rng.uniform(0, 5000, (n, 3)).astype(np.float32), chunks=(1000, 3), compressor=comp)
+                g.array("gene_identity", gid, chunks=(1000, 1), compressor=comp)
+                want += int((gid < 18).sum())
+        store.close()
+
+        out, t = {}, time.time()
+
+        def go():
+            try:
+                out["r"] = predict.read_points(str(f), genes[:18])
+            except Exception as e:      # reported below
+                out["e"] = e
+
+        th = threading.Thread(target=go, daemon=True)
+        th.start()
+        th.join(60)
+        if th.is_alive():
+            raise RuntimeError("the transcript reader hung (no result after 60 s)")
+        if "e" in out:
+            raise out["e"]
+        got = len(out["r"][0])
+        if got != want:
+            raise RuntimeError(f"read {got} points, expected {want}")
+        return f"{got} points from 96 pieces in {time.time() - t:.1f} s"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def run():
     import config
     rows = {
@@ -164,6 +223,7 @@ def run():
         "h5ad": _check("h5ad", _h5ad),
         "tkinter": _check("tkinter", _tk),
         "region_model": _check("region_model", _region_model),
+        "transcript_read": _check("transcript_read", _transcript_read),
     }
     return {
         "ok": all(r["ok"] for r in rows.values()),
